@@ -1,0 +1,198 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"trusttrove/indexer/config"
+	"trusttrove/indexer/db"
+	"trusttrove/indexer/soroban"
+
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/stellar/go-stellar-sdk/keypair"
+	"github.com/stellar/go-stellar-sdk/xdr"
+)
+
+type APIHandler struct {
+	cfg             *config.Config
+	serverKP        *keypair.Full
+	submitMu        sync.Mutex
+	seqMgr          sequenceManager
+	statsMu         sync.RWMutex
+	statsData       *db.ProtocolStats
+	statsCached     time.Time
+	respCache       *TTLCache
+	listenerHealth  *ListenerHealth
+	dbHealthChecker func(context.Context) error
+
+	// dependency-injectable storage and contract readers. Defaults are wired
+	// in NewAPIHandler so production behavior is unchanged; tests in this
+	// package can override individual fields to avoid requiring a live DB
+	// or Soroban RPC.
+	getInvoiceByIDFn              func(context.Context, string) (*db.DbInvoice, error)
+	getPoolStatsFn                func(context.Context) (*db.DbPoolStats, error)
+	getPoolSnapshotsFn            func(context.Context, int) ([]*db.DbPoolSnapshotHistory, error)
+	getPoolExposureByIssuerFn     func(context.Context) ([]*db.PoolExposureByIssuer, error)
+	getRecentEventsFn             func(context.Context, int, string) ([]*db.EventLog, error)
+	getRecentEventsPageFn         func(context.Context, int, string, *db.EventCursor) ([]*db.EventLog, string, error)
+	getInvoiceEventsFn            func(context.Context, string) ([]*db.EventLog, error)
+	getIndexerWatermarkFn         func(context.Context) (*db.IndexerWatermark, error)
+	getEventsByTxHashFn           func(context.Context, string) ([]*db.EventLog, error)
+	getProtocolStatsFn            func(context.Context) (*db.ProtocolStats, error)
+	patchInvoiceStatusFn          func(context.Context, string, string) error
+	storeInvoiceDocumentHashFn    func(context.Context, string, string) error
+	getInvoiceIDsByDocumentHashFn func(context.Context, string) ([]string, error)
+	getPartyHistoryFn             func(context.Context, string, int64) (*db.PartyHistory, error)
+	exportInvoicesForIssuerFn     func(context.Context, string, string, string) ([]*db.DbInvoice, error)
+	getIssuerAgingFn              func(context.Context, string, int64) (*db.ReceivablesAgingSummary, error)
+	getPoolExposureByBuyerFn      func(context.Context, int64) (*db.BuyerExposureResponse, error)
+	getPoolMaturityLadderFn       func(context.Context, int64) (*db.MaturityLadderResponse, error)
+	getLPCashFlowFn               func(context.Context, string, *db.LPCashFlowCursor, int) (*db.LPCashFlowResponse, error)
+	readContractFn                func(ctx context.Context, rpcURL string, contractID string, method string, args []xdr.ScVal, serverKP *keypair.Full) (xdr.ScVal, error)
+}
+
+func NewAPIHandler(cfg *config.Config) (*APIHandler, error) {
+	kp, err := GetServerKeypair(cfg.ServerSeed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid server seed: %w", err)
+	}
+	return &APIHandler{
+		cfg:             cfg,
+		serverKP:        kp,
+		respCache:       NewTTLCache(),
+		listenerHealth:  NewListenerHealth(time.Duration(cfg.IndexerPollIntervalMs) * time.Millisecond),
+		dbHealthChecker: defaultDBHealthChecker,
+		getInvoiceByIDFn: func(ctx context.Context, id string) (*db.DbInvoice, error) {
+			return db.GetInvoiceByID(ctx, db.Pool, id)
+		},
+		getPoolStatsFn:            db.GetPoolStats,
+		getPoolSnapshotsFn:        db.GetPoolSnapshotHistory,
+		getPoolExposureByIssuerFn: db.GetActivePoolExposureByIssuer,
+		getRecentEventsFn:         db.GetRecentEvents,
+		getRecentEventsPageFn:     db.GetRecentEventsPage,
+		getInvoiceEventsFn:        db.GetInvoiceEvents,
+		getIndexerWatermarkFn:     db.GetIndexerWatermark,
+		getEventsByTxHashFn:       getEventsByTxHashFnDefault,
+		getProtocolStatsFn:        db.GetProtocolStats,
+		patchInvoiceStatusFn: func(ctx context.Context, id, status string) error {
+			return db.UpdateInvoiceStatus(ctx, db.Pool, id, status)
+		},
+		storeInvoiceDocumentHashFn: func(ctx context.Context, id, hash string) error {
+			return db.StoreInvoiceDocumentHash(ctx, db.Pool, id, hash)
+		},
+		getInvoiceIDsByDocumentHashFn: func(ctx context.Context, hash string) ([]string, error) {
+			return db.GetInvoiceIDsByDocumentHash(ctx, db.Pool, hash)
+		},
+		getPartyHistoryFn: func(ctx context.Context, address string, now int64) (*db.PartyHistory, error) {
+			return db.GetPartyHistory(ctx, db.Pool, address, now)
+		},
+		exportInvoicesForIssuerFn: exportInvoicesForIssuerFn,
+		getIssuerAgingFn: func(ctx context.Context, issuer string, asOf int64) (*db.ReceivablesAgingSummary, error) {
+			return db.GetIssuerReceivablesAging(ctx, db.Pool, issuer, asOf)
+		},
+		getPoolExposureByBuyerFn: func(ctx context.Context, asOf int64) (*db.BuyerExposureResponse, error) {
+			return db.GetPoolExposureByBuyer(ctx, db.Pool, asOf)
+		},
+		getPoolMaturityLadderFn: func(ctx context.Context, asOf int64) (*db.MaturityLadderResponse, error) {
+			return db.GetPoolMaturityLadder(ctx, db.Pool, asOf)
+		},
+		getLPCashFlowFn: func(ctx context.Context, address string, after *db.LPCashFlowCursor, limit int) (*db.LPCashFlowResponse, error) {
+			return db.GetLPCashFlow(ctx, db.Pool, address, after, limit)
+		},
+		readContractFn: soroban.ReadContract,
+	}, nil
+}
+
+func GetServerKeypair(seed string) (*keypair.Full, error) {
+	if strings.TrimSpace(seed) == "" {
+		return nil, fmt.Errorf("empty server seed")
+	}
+	return keypair.ParseFull(seed)
+}
+
+// writeJSON sets the Content-Type header, writes the status code, encodes v as
+// JSON, and logs any encoding error at WARN level.
+func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		slog.Warn("failed to encode JSON response", "error", err)
+	}
+}
+
+// httpError pairs a client-facing message with the status code it should be
+// served under. It lets the handler helpers in this package report failures
+// without holding a http.ResponseWriter, which keeps them unit-testable.
+type httpError struct {
+	status  int
+	message string
+}
+
+func (e *httpError) Error() string { return e.message }
+
+// Status returns the HTTP status code this error should be served under.
+func (e *httpError) Status() int { return e.status }
+
+// httpErrorf builds an httpError with a formatted message.
+func httpErrorf(status int, format string, args ...interface{}) *httpError {
+	return &httpError{status: status, message: fmt.Sprintf(format, args...)}
+}
+
+// internalError logs the full error server-side and responds with a generic,
+// client-safe message. Raw error text from the database, Soroban RPC or any
+// other backend can disclose internals (table and constraint names,
+// connection strings, or an RPC URL carrying a provider API key), so it must
+// never reach the response body — operators correlate via the request ID and
+// the log entry instead.
+func internalError(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	slog.ErrorContext(r.Context(), msg,
+		"error", err,
+		"request_id", middleware.GetReqID(r.Context()),
+		"method", r.Method,
+		"path", r.URL.Path,
+	)
+	http.Error(w, msg+" (request id: "+middleware.GetReqID(r.Context())+")", http.StatusInternalServerError)
+}
+
+// writeHTTPError serves err as a plain-text error response, using the status
+// code carried by an *httpError. Only httpError values reach the client; any
+// other error is a potential leak of backend internals, so it is logged and
+// answered with a generic 500 message instead of err.Error().
+func writeHTTPError(w http.ResponseWriter, r *http.Request, err error) {
+	var he *httpError
+	if errors.As(err, &he) {
+		http.Error(w, he.message, he.status)
+		return
+	}
+	internalError(w, r, "internal server error", err)
+}
+
+func (h *APIHandler) ListenerHealth() *ListenerHealth {
+	if h.listenerHealth == nil {
+		var pollInterval time.Duration
+		if h.cfg != nil {
+			pollInterval = time.Duration(h.cfg.IndexerPollIntervalMs) * time.Millisecond
+		}
+		h.listenerHealth = NewListenerHealth(pollInterval)
+	}
+	return h.listenerHealth
+}
+
+func (h *APIHandler) CheckHealth(ctx context.Context) error {
+	if h.dbHealthChecker != nil {
+		if err := h.dbHealthChecker(ctx); err != nil {
+			return fmt.Errorf("database health check failed: %w", err)
+		}
+	}
+	if h.ListenerHealth() != nil && !h.ListenerHealth().IsHealthy() {
+		return fmt.Errorf("listener is not healthy")
+	}
+	return nil
+}

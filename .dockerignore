@@ -1,0 +1,30 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# Dependencies
+node_modules
+.pnp
+.pnp.js
+
+# Build output
+.next
+out
+dist
+build
+
+# Git
+.git
+
+# Environment files — the Docker build uses build-args instead
+.env
+.env.local
+.env.*.local
+
+# Logs
+*.log
+
+# OS / editor cruft
+.DS_Store
+*.swp
+
+# Test / coverage output
+coverage
+playwright-report

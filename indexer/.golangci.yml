@@ -1,0 +1,21 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+run:
+  timeout: 5m
+
+linters:
+  disable-all: true
+  enable:
+    - errcheck
+    - staticcheck
+    - govet
+    - ineffassign
+    - unused
+    - errorlint
+
+linters-settings:
+  staticcheck:
+    checks: ["SA*", "S1*"]
+  errorlint:
+    errorf: true
+    comparison: true
+    asserts: true
